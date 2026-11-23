@@ -60,7 +60,7 @@ BACKUP_KEY_VERSION = 1
 # ─── Brevo API Config ───
 BREVO_API_KEY = os.getenv("BREVO_API_KEY", "").strip()
 BREVO_SENDER_EMAIL = os.getenv("BREVO_SENDER_EMAIL", "noreply@smartcollect.com").strip()
-BREVO_SENDER_NAME = os.getenv("BREVO_SENDER_NAME", "SmartCollect").strip()
+BREVO_SENDER_NAME = os.getenv("BREVO_SENDER_NAME", "Tablyo").strip()
 
 if not ADMIN_API_KEY:
     print("⚠️  [WARN] ADMIN_API_KEY non définie.")
@@ -137,10 +137,10 @@ def _send_reset_email(to_email: str, otp_code: str) -> bool:
             json={
                 "sender": {"name": BREVO_SENDER_NAME, "email": BREVO_SENDER_EMAIL},
                 "to": [{"email": to_email}],
-                "subject": "Code de réinitialisation - SmartCollect",
+                "subject": "Code de réinitialisation - Tablyo",
                 "htmlContent": f"""
                 <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 10px;">
-                    <h2 style="color: #4F46E5; text-align: center;">SmartCollect</h2>
+                    <h2 style="color: #4F46E5; text-align: center;">Tablyo</h2>
                     <p>Bonjour,</p>
                     <p>Vous avez demandé la réinitialisation de votre mot de passe.</p>
                     <p>Voici votre code de sécurité :</p>

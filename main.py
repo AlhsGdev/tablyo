@@ -231,12 +231,12 @@ _rate_limit_store: dict = {}
 RATE_LIMIT_WINDOW_SEC = 60
 RATE_LIMIT_MAX_REQUESTS = 10
 
-def check_rate_limit(identifier: str):
+def check_rate_limit(identifier: str, window_sec: int = RATE_LIMIT_WINDOW_SEC, max_requests: int = RATE_LIMIT_MAX_REQUESTS):
     now = time.time()
     history = _rate_limit_store.get(identifier, [])
-    history = [t for t in history if now - t < RATE_LIMIT_WINDOW_SEC]
-    if len(history) >= RATE_LIMIT_MAX_REQUESTS:
-        raise HTTPException(429, "Trop de requêtes. Réessayez dans une minute.")
+    history = [t for t in history if now - t < window_sec]
+    if len(history) >= max_requests:
+        raise HTTPException(429, "Trop de requêtes. Réessayez plus tard.")
     history.append(now)
     _rate_limit_store[identifier] = history
 
@@ -924,6 +924,9 @@ def auth_login(req: LoginRequest, db: Session = Depends(get_db)):
 @app.post("/api/auth/forgot-password")
 def auth_forgot_password(req: ForgotPasswordRequest, db: Session = Depends(get_db)):
     email = _normalize_email(req.email)
+    # A real email is sent below: at most 3 every 10 minutes per address,
+    # whoever asks (this is unauthenticated, by design).
+    check_rate_limit(f"forgot:{email}", window_sec=600, max_requests=3)
     account = db.query(Account).filter(Account.email == email).first()
     if account:
         otp_code = ''.join(random.choices(string.digits, k=6))
@@ -942,6 +945,9 @@ def auth_forgot_password(req: ForgotPasswordRequest, db: Session = Depends(get_d
 @app.post("/api/auth/reset-password")
 def auth_reset_password(req: ResetPasswordRequest, db: Session = Depends(get_db)):
     email = _normalize_email(req.email)
+    # The 6-digit code is guessable by brute force without this: at most
+    # 10 tries every 10 minutes per address.
+    check_rate_limit(f"reset:{email}", window_sec=600, max_requests=10)
     account = db.query(Account).filter(Account.email == email).first()
     if not account: raise HTTPException(404, "Compte introuvable.")
     code_row = db.query(AppConfig).filter(AppConfig.key == f"reset_code_{email}").first()

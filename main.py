@@ -27,6 +27,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response
 
 import play_billing
+import public_forms
 from privacy import delete_account_page_html, privacy_page
 from pydantic import BaseModel, Field
 from sqlalchemy import (
@@ -61,6 +62,11 @@ BACKUP_KEY_VERSION = 1
 BREVO_API_KEY = os.getenv("BREVO_API_KEY", "").strip()
 BREVO_SENDER_EMAIL = os.getenv("BREVO_SENDER_EMAIL", "noreply@smartcollect.com").strip()
 BREVO_SENDER_NAME = os.getenv("BREVO_SENDER_NAME", "Tablyo").strip()
+
+# Public web forms: overrides the host used to build a shareable /f/{token}
+# URL when the service isn't reached at its own request.base_url (e.g. behind
+# a proxy). Empty = use request.base_url as-is.
+PUBLIC_FORM_BASE_URL = os.getenv("PUBLIC_FORM_BASE_URL", "").strip()
 
 if not ADMIN_API_KEY:
     print("⚠️  [WARN] ADMIN_API_KEY non définie.")
@@ -161,6 +167,33 @@ def _send_reset_email(to_email: str, otp_code: str) -> bool:
         else:
             print(f"❌ [EMAIL ERROR] Brevo API a refusé : {res.status_code} - {res.text}")
             return False
+    except Exception as e:
+        print(f"❌ [EMAIL ERROR] Exception : {e}")
+        return False
+
+def _send_html_email(to_email: str, subject: str, html_content: str) -> bool:
+    """Same Brevo HTTP API as _send_reset_email, for a caller-supplied
+    subject/body (public-form invitations)."""
+    if not BREVO_API_KEY:
+        print("⚠️ [EMAIL] BREVO_API_KEY non configurée sur Render.")
+        return False
+    try:
+        res = requests.post(
+            "https://api.brevo.com/v3/smtp/email",
+            headers={"accept": "application/json", "api-key": BREVO_API_KEY, "content-type": "application/json"},
+            json={
+                "sender": {"name": BREVO_SENDER_NAME, "email": BREVO_SENDER_EMAIL},
+                "to": [{"email": to_email}],
+                "subject": subject,
+                "htmlContent": html_content,
+            },
+            timeout=15,
+        )
+        if res.status_code in (200, 201, 202):
+            print(f"✅ [EMAIL] Envoyé à {to_email} (via API HTTP)")
+            return True
+        print(f"❌ [EMAIL ERROR] Brevo API a refusé : {res.status_code} - {res.text}")
+        return False
     except Exception as e:
         print(f"❌ [EMAIL ERROR] Exception : {e}")
         return False
@@ -277,6 +310,7 @@ class LicensePlan(Base):
     allow_merge_tables = Column(Boolean, default=False)
     allow_custom_branding = Column(Boolean, default=False)
     allow_reminders = Column(Boolean, default=False)
+    allow_public_forms = Column(Boolean, default=False)
     max_devices = Column(Integer, default=1)
     is_active = Column(Boolean, default=True)
     display_order = Column(Integer, default=0)
@@ -378,6 +412,57 @@ Index("ix_account_devices_account_active", AccountDevice.account_id, AccountDevi
 Index("ix_account_devices_device_active", AccountDevice.device_id, AccountDevice.is_active)
 
 # ═══════════════════════════════════════════════════════════
+# FORMULAIRES PUBLICS (lien unique, sans l'app)
+# ═══════════════════════════════════════════════════════════
+class PublicFormLink(Base):
+    __tablename__ = "public_form_links"
+    id = Column(Integer, primary_key=True)
+    account_id = Column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False, index=True)
+    table_local_id = Column(Integer, nullable=False)
+    table_name = Column(String(120), nullable=False)
+    mode = Column(String(10), nullable=False)  # 'open' | 'closed'
+    token_hash = Column(String(64), unique=True, nullable=True, index=True)  # mode 'open' only
+    schema_json = Column(Text, nullable=False)  # [{id,name,type,required,options}]
+    title = Column(String(150), default="")
+    intro_text = Column(Text, default="")
+    accent_hex = Column(String(7), default="#0E7C86")
+    logo_base64 = Column(Text, nullable=True)
+    layout_key = Column(String(30), default="classic")
+    theme_variant = Column(String(10), default="light")
+    tone = Column(String(10), default="formal")
+    is_active = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=get_utc_now)
+    revoked_at = Column(DateTime, nullable=True)
+    last_submission_at = Column(DateTime, nullable=True)
+
+class PublicFormInvite(Base):
+    __tablename__ = "public_form_invites"
+    id = Column(Integer, primary_key=True)
+    link_id = Column(Integer, ForeignKey("public_form_links.id", ondelete="CASCADE"), nullable=False, index=True)
+    email = Column(String(255), nullable=False)
+    token_hash = Column(String(64), unique=True, nullable=False, index=True)
+    status = Column(String(12), default="pending")  # pending|sent|opened|submitted|revoked|expired
+    sent_at = Column(DateTime, nullable=True)
+    opened_at = Column(DateTime, nullable=True)
+    submitted_at = Column(DateTime, nullable=True)
+    revoked_at = Column(DateTime, nullable=True)
+    expires_at = Column(DateTime, nullable=False)
+    send_error = Column(Text, default="")
+    created_at = Column(DateTime, default=get_utc_now)
+
+class PublicFormSubmission(Base):
+    __tablename__ = "public_form_submissions"
+    id = Column(Integer, primary_key=True)
+    link_id = Column(Integer, ForeignKey("public_form_links.id", ondelete="CASCADE"), nullable=False, index=True)
+    invite_id = Column(Integer, ForeignKey("public_form_invites.id", ondelete="CASCADE"), nullable=True)
+    values_json = Column(Text, nullable=False)
+    media_json = Column(Text, default="")
+    submitted_ip = Column(String(64), default="")
+    submitted_at = Column(DateTime, default=get_utc_now)
+    fetched_at = Column(DateTime, nullable=True)
+    fetch_batch_id = Column(String(64), nullable=True)
+
+# ═══════════════════════════════════════════════════════════
 # MIGRATIONS
 # ═══════════════════════════════════════════════════════════
 print("[startup] Début des migrations...")
@@ -454,6 +539,65 @@ migrations = [
     ("Plan business -> enterprise (hidden, given by the admin)",
      "UPDATE license_plans SET code = 'enterprise', name = 'Entreprise', description = 'Sur devis - postes à la carte', is_active = FALSE WHERE code = 'business' AND NOT EXISTS (SELECT 1 FROM license_plans WHERE code = 'enterprise')"),
     ("Accounts business -> enterprise", "UPDATE accounts SET plan_code = 'enterprise' WHERE plan_code = 'business'"),
+    ("ALTER license_plans.allow_public_forms", "ALTER TABLE license_plans ADD COLUMN IF NOT EXISTS allow_public_forms BOOLEAN DEFAULT FALSE"),
+    ("CREATE TABLE public_form_links IF NOT EXISTS",
+     "CREATE TABLE IF NOT EXISTS public_form_links ("
+     "  id SERIAL PRIMARY KEY,"
+     "  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,"
+     "  table_local_id INTEGER NOT NULL,"
+     "  table_name VARCHAR(120) NOT NULL,"
+     "  mode VARCHAR(10) NOT NULL,"
+     "  token_hash VARCHAR(64) UNIQUE,"
+     "  schema_json TEXT NOT NULL,"
+     "  title VARCHAR(150) DEFAULT '',"
+     "  intro_text TEXT DEFAULT '',"
+     "  accent_hex VARCHAR(7) DEFAULT '#0E7C86',"
+     "  logo_base64 TEXT,"
+     "  layout_key VARCHAR(30) DEFAULT 'classic',"
+     "  theme_variant VARCHAR(10) DEFAULT 'light',"
+     "  tone VARCHAR(10) DEFAULT 'formal',"
+     "  is_active BOOLEAN DEFAULT TRUE,"
+     "  created_at TIMESTAMP DEFAULT NOW(),"
+     "  revoked_at TIMESTAMP,"
+     "  last_submission_at TIMESTAMP"
+     ")"),
+    ("CREATE INDEX public_form_links.account_id",
+     "CREATE INDEX IF NOT EXISTS ix_public_form_links_account ON public_form_links(account_id)"),
+    ("CREATE INDEX public_form_links.token_hash",
+     "CREATE INDEX IF NOT EXISTS ix_public_form_links_token ON public_form_links(token_hash)"),
+    ("CREATE TABLE public_form_invites IF NOT EXISTS",
+     "CREATE TABLE IF NOT EXISTS public_form_invites ("
+     "  id SERIAL PRIMARY KEY,"
+     "  link_id INTEGER NOT NULL REFERENCES public_form_links(id) ON DELETE CASCADE,"
+     "  email VARCHAR(255) NOT NULL,"
+     "  token_hash VARCHAR(64) UNIQUE NOT NULL,"
+     "  status VARCHAR(12) DEFAULT 'pending',"
+     "  sent_at TIMESTAMP,"
+     "  opened_at TIMESTAMP,"
+     "  submitted_at TIMESTAMP,"
+     "  revoked_at TIMESTAMP,"
+     "  expires_at TIMESTAMP NOT NULL,"
+     "  send_error TEXT DEFAULT '',"
+     "  created_at TIMESTAMP DEFAULT NOW()"
+     ")"),
+    ("CREATE INDEX public_form_invites.link_id",
+     "CREATE INDEX IF NOT EXISTS ix_public_form_invites_link ON public_form_invites(link_id)"),
+    ("CREATE INDEX public_form_invites.token_hash",
+     "CREATE INDEX IF NOT EXISTS ix_public_form_invites_token ON public_form_invites(token_hash)"),
+    ("CREATE TABLE public_form_submissions IF NOT EXISTS",
+     "CREATE TABLE IF NOT EXISTS public_form_submissions ("
+     "  id SERIAL PRIMARY KEY,"
+     "  link_id INTEGER NOT NULL REFERENCES public_form_links(id) ON DELETE CASCADE,"
+     "  invite_id INTEGER REFERENCES public_form_invites(id) ON DELETE CASCADE,"
+     "  values_json TEXT NOT NULL,"
+     "  media_json TEXT DEFAULT '',"
+     "  submitted_ip VARCHAR(64) DEFAULT '',"
+     "  submitted_at TIMESTAMP DEFAULT NOW(),"
+     "  fetched_at TIMESTAMP,"
+     "  fetch_batch_id VARCHAR(64)"
+     ")"),
+    ("CREATE INDEX public_form_submissions.link_id",
+     "CREATE INDEX IF NOT EXISTS ix_public_form_submissions_link ON public_form_submissions(link_id)"),
 ]
 
 for name, sql in migrations:
@@ -592,8 +736,8 @@ def _get_plan_max_devices(plan_code: str, db: Session) -> int:
 def _get_plan_limits(plan_code: str, db: Session) -> dict:
     plan = db.query(LicensePlan).filter(LicensePlan.code == plan_code).first()
     if plan:
-        return {"max_tables": plan.max_tables, "max_rows_per_table": plan.max_rows_per_table, "allow_export": bool(plan.allow_export), "allow_cloud_backup": bool(plan.allow_cloud_backup), "allow_bulk_export": bool(plan.allow_bulk_export), "allow_merge_tables": bool(plan.allow_merge_tables), "allow_custom_branding": bool(plan.allow_custom_branding), "allow_reminders": bool(plan.allow_reminders), "max_devices": plan.max_devices}
-    return {"max_tables": 1 if plan_code == "trial" else 999999, "max_rows_per_table": 50 if plan_code == "trial" else 999999, "allow_export": plan_code != "trial", "allow_cloud_backup": plan_code in ("pro", "enterprise"), "allow_bulk_export": plan_code in ("pro", "enterprise"), "allow_merge_tables": plan_code in ("pro", "enterprise"), "allow_custom_branding": plan_code in ("pro", "enterprise"), "allow_reminders": plan_code in ("pro", "enterprise"), "max_devices": {"trial": 1, "basic": 1, "pro": 3, "enterprise": 2}.get(plan_code, 1)}
+        return {"max_tables": plan.max_tables, "max_rows_per_table": plan.max_rows_per_table, "allow_export": bool(plan.allow_export), "allow_cloud_backup": bool(plan.allow_cloud_backup), "allow_bulk_export": bool(plan.allow_bulk_export), "allow_merge_tables": bool(plan.allow_merge_tables), "allow_custom_branding": bool(plan.allow_custom_branding), "allow_reminders": bool(plan.allow_reminders), "allow_public_forms": bool(plan.allow_public_forms), "max_devices": plan.max_devices}
+    return {"max_tables": 1 if plan_code == "trial" else 999999, "max_rows_per_table": 50 if plan_code == "trial" else 999999, "allow_export": plan_code != "trial", "allow_cloud_backup": plan_code in ("pro", "enterprise"), "allow_bulk_export": plan_code in ("pro", "enterprise"), "allow_merge_tables": plan_code in ("pro", "enterprise"), "allow_custom_branding": plan_code in ("pro", "enterprise"), "allow_reminders": plan_code in ("pro", "enterprise"), "allow_public_forms": False, "max_devices": {"trial": 1, "basic": 1, "pro": 3, "enterprise": 2}.get(plan_code, 1)}
 
 def _enforce_device_limit(account: Account, device_id: str, device_name: str, platform: str, app_version: str, db: Session) -> AccountDevice:
     clean_device = (device_id or "").strip().upper()
@@ -646,7 +790,7 @@ def _account_to_access_payload(account: Account, db: Session) -> dict:
     plan = db.query(LicensePlan).filter(LicensePlan.code == plan_code).first()
     expired = bool(account.expires_at and get_utc_now() > account.expires_at)
     org = _org_of(account, db)
-    return {"organization": _org_payload(org, account, db) if org else None, "mode": "expired" if expired else ("trial" if account.is_trial else "full"), "expired": expired, "is_trial": bool(account.is_trial), "plan_code": plan_code, "plan_name": plan.name if plan else plan_code.capitalize(), "expires_at": account.expires_at.isoformat() if account.expires_at else None, "max_tables": limits["max_tables"], "max_rows_per_table": limits["max_rows_per_table"], "allow_export": limits["allow_export"], "allow_cloud_backup": limits["allow_cloud_backup"], "allow_bulk_export": limits["allow_bulk_export"], "allow_merge_tables": limits["allow_merge_tables"], "allow_custom_branding": limits["allow_custom_branding"], "allow_reminders": limits["allow_reminders"], "max_devices": limits["max_devices"]}
+    return {"organization": _org_payload(org, account, db) if org else None, "mode": "expired" if expired else ("trial" if account.is_trial else "full"), "expired": expired, "is_trial": bool(account.is_trial), "plan_code": plan_code, "plan_name": plan.name if plan else plan_code.capitalize(), "expires_at": account.expires_at.isoformat() if account.expires_at else None, "max_tables": limits["max_tables"], "max_rows_per_table": limits["max_rows_per_table"], "allow_export": limits["allow_export"], "allow_cloud_backup": limits["allow_cloud_backup"], "allow_bulk_export": limits["allow_bulk_export"], "allow_merge_tables": limits["allow_merge_tables"], "allow_custom_branding": limits["allow_custom_branding"], "allow_reminders": limits["allow_reminders"], "allow_public_forms": limits["allow_public_forms"], "max_devices": limits["max_devices"]}
 
 def _get_default_trial_config(db: Session) -> tuple:
     defaults = {"default_trial_val": "7", "default_trial_unit": "Jours"}
@@ -780,6 +924,7 @@ class UpdatePlanRequest(BaseModel):
     allow_merge_tables: Optional[bool] = None
     allow_custom_branding: Optional[bool] = None
     allow_reminders: Optional[bool] = None
+    allow_public_forms: Optional[bool] = None
     max_devices: Optional[int] = None
     is_active: Optional[bool] = None
     display_order: Optional[int] = None
@@ -1212,6 +1357,311 @@ def delete_account_page(lang: str = "fr"):
     """Public page to delete an account without the app (Google Play)."""
     return delete_account_page_html(lang)
 
+# ═══════════════════════════════════════════════════════════
+# FORMULAIRES PUBLICS — côté compte (appelés par l'app)
+# ═══════════════════════════════════════════════════════════
+MAX_INVITES_PER_LINK = 200
+INVITE_EXPIRES_DAYS = 14
+SUBMISSION_PURGE_AFTER_HOURS = 48
+FORM_VIEW_RATE_MAX = 30
+FORM_SUBMIT_RATE_WINDOW_SEC = 3600
+FORM_SUBMIT_RATE_MAX_OPEN = 20
+
+class PublicFormColumnIn(BaseModel):
+    id: int
+    name: str = Field(..., max_length=120)
+    type: str
+    required: bool = False
+    options: List[str] = []
+
+class CreatePublicFormLinkRequest(BaseModel):
+    session_token: str
+    table_local_id: int
+    table_name: str = Field(..., max_length=120)
+    mode: str  # 'open' | 'closed'
+    columns: List[PublicFormColumnIn]
+    title: str = Field("", max_length=150)
+    intro_text: str = ""
+    accent_hex: str = Field("#0E7C86", max_length=7)
+    logo_base64: Optional[str] = None
+    layout_key: str = Field("classic", max_length=30)
+    theme_variant: str = Field("light", max_length=10)
+    tone: str = Field("formal", max_length=10)
+    brand_name: str = Field("", max_length=150)
+    invite_emails: List[str] = []
+
+class PublicFormSessionRequest(BaseModel):
+    session_token: str
+
+class AckPublicFormSubmissionsRequest(BaseModel):
+    session_token: str
+    submission_ids: List[int]
+
+def _form_base_url(request: Request) -> str:
+    return PUBLIC_FORM_BASE_URL or str(request.base_url).rstrip("/")
+
+def _public_form_link_dict(l: "PublicFormLink", db: Session) -> dict:
+    invites = db.query(PublicFormInvite).filter(PublicFormInvite.link_id == l.id).order_by(PublicFormInvite.created_at.asc()).all() if l.mode == "closed" else []
+    return {
+        "id": l.id, "table_local_id": l.table_local_id, "table_name": l.table_name, "mode": l.mode,
+        "title": l.title or "", "is_active": bool(l.is_active), "created_at": _iso(l.created_at),
+        "revoked_at": _iso(l.revoked_at), "last_submission_at": _iso(l.last_submission_at),
+        "invites": [{
+            "id": i.id, "email": i.email, "status": i.status, "sent_at": _iso(i.sent_at),
+            "opened_at": _iso(i.opened_at), "submitted_at": _iso(i.submitted_at),
+            "expires_at": _iso(i.expires_at), "send_error": i.send_error or "",
+        } for i in invites],
+    }
+
+def _send_public_form_invite(link: "PublicFormLink", invite: "PublicFormInvite", token: str, brand_name: str, base_url: str):
+    """Sends (or re-sends) one invitation e-mail and updates the invite's
+    status in place. Never raises: a Brevo failure is recorded on the
+    invite, not surfaced as a 5xx to the app."""
+    cta_url = f"{base_url}/f/{token}"
+    logo_uri = f"data:image/png;base64,{link.logo_base64}" if link.logo_base64 else None
+    subject, html_content = public_forms.render_invite_email_html(
+        link.layout_key, link.theme_variant, link.tone,
+        brand_name=brand_name or "Tablyo", brand_color=link.accent_hex, logo_data_uri=logo_uri,
+        form_title=link.title or "Formulaire", cta_url=cta_url,
+        expires_at=invite.expires_at.strftime("%d/%m/%Y") if invite.expires_at else None,
+    )
+    sent = _send_html_email(invite.email, subject, html_content)
+    invite.status = "sent" if sent else "pending"
+    invite.sent_at = get_utc_now() if sent else invite.sent_at
+    invite.send_error = "" if sent else "Envoi Brevo échoué."
+
+@app.post("/api/public-forms/links")
+def create_public_form_link(req: CreatePublicFormLinkRequest, request: Request, db: Session = Depends(get_db)):
+    account = _session_account(req.session_token, db)
+    limits = _get_plan_limits(account.plan_code, db)
+    if not limits.get("allow_public_forms"):
+        raise HTTPException(403, "Les formulaires en ligne ne sont pas inclus dans votre formule.")
+    if req.mode not in ("open", "closed"):
+        raise HTTPException(400, "Mode invalide.")
+    try:
+        schema = public_forms.validate_schema_snapshot([c.dict() for c in req.columns])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+    link = PublicFormLink(
+        account_id=account.id, table_local_id=req.table_local_id, table_name=req.table_name[:120],
+        mode=req.mode, schema_json=json.dumps(schema, ensure_ascii=False), title=req.title[:150],
+        intro_text=req.intro_text, accent_hex=req.accent_hex[:7] or "#0E7C86", logo_base64=req.logo_base64,
+        layout_key=req.layout_key[:30] or "classic", theme_variant=req.theme_variant[:10] or "light",
+        tone=req.tone[:10] or "formal",
+    )
+    db.add(link)
+    db.flush()  # assigns link.id before it's referenced below
+
+    base_url = _form_base_url(request)
+    if req.mode == "open":
+        token = public_forms.generate_token()
+        link.token_hash = public_forms.hash_token(token)
+        db.commit()
+        return {"status": "success", "link": {"id": link.id, "mode": "open", "url": f"{base_url}/f/{token}"}}
+
+    seen, emails = set(), []
+    for raw in req.invite_emails:
+        e = _normalize_email(raw)
+        if e and e not in seen and _validate_email(e):
+            seen.add(e)
+            emails.append(e)
+    if not emails:
+        db.rollback()
+        raise HTTPException(400, "Au moins un e-mail valide est requis pour un lien fermé.")
+    if len(emails) > MAX_INVITES_PER_LINK:
+        db.rollback()
+        raise HTTPException(400, f"Maximum {MAX_INVITES_PER_LINK} e-mails par lien.")
+
+    invites_out = []
+    for e in emails:
+        token = public_forms.generate_token()
+        invite = PublicFormInvite(
+            link_id=link.id, email=e, token_hash=public_forms.hash_token(token),
+            expires_at=get_utc_now() + timedelta(days=INVITE_EXPIRES_DAYS),
+        )
+        db.add(invite)
+        db.flush()
+        _send_public_form_invite(link, invite, token, req.brand_name, base_url)
+        invites_out.append({"email": e, "status": invite.status})
+    db.commit()
+    return {"status": "success", "link": {"id": link.id, "mode": "closed"}, "invites": invites_out}
+
+@app.get("/api/public-forms/links")
+def list_public_form_links(session_token: str, table_local_id: Optional[int] = None, db: Session = Depends(get_db)):
+    account = _session_account(session_token, db)
+    q = db.query(PublicFormLink).filter(PublicFormLink.account_id == account.id)
+    if table_local_id is not None:
+        q = q.filter(PublicFormLink.table_local_id == table_local_id)
+    links = q.order_by(PublicFormLink.created_at.desc()).all()
+    return {"status": "success", "links": [_public_form_link_dict(l, db) for l in links]}
+
+@app.post("/api/public-forms/links/{link_id}/revoke")
+def revoke_public_form_link(link_id: int, req: PublicFormSessionRequest, db: Session = Depends(get_db)):
+    account = _session_account(req.session_token, db)
+    link = db.query(PublicFormLink).filter(PublicFormLink.id == link_id, PublicFormLink.account_id == account.id).first()
+    if not link: raise HTTPException(404, "Lien introuvable.")
+    link.is_active = False
+    link.revoked_at = get_utc_now()
+    db.commit()
+    return {"status": "success"}
+
+@app.post("/api/public-forms/invites/{invite_id}/revoke")
+def revoke_public_form_invite(invite_id: int, req: PublicFormSessionRequest, db: Session = Depends(get_db)):
+    account = _session_account(req.session_token, db)
+    invite = db.query(PublicFormInvite).join(PublicFormLink, PublicFormInvite.link_id == PublicFormLink.id).filter(PublicFormInvite.id == invite_id, PublicFormLink.account_id == account.id).first()
+    if not invite: raise HTTPException(404, "Invitation introuvable.")
+    invite.status = "revoked"
+    invite.revoked_at = get_utc_now()
+    db.commit()
+    return {"status": "success"}
+
+@app.post("/api/public-forms/invites/{invite_id}/resend")
+def resend_public_form_invite(invite_id: int, req: PublicFormSessionRequest, request: Request, db: Session = Depends(get_db)):
+    account = _session_account(req.session_token, db)
+    row = db.query(PublicFormInvite, PublicFormLink).join(PublicFormLink, PublicFormInvite.link_id == PublicFormLink.id).filter(PublicFormInvite.id == invite_id, PublicFormLink.account_id == account.id).first()
+    if not row: raise HTTPException(404, "Invitation introuvable.")
+    invite, link = row
+    if invite.status == "submitted": raise HTTPException(400, "Cette personne a déjà répondu.")
+    token = public_forms.generate_token()
+    invite.token_hash = public_forms.hash_token(token)
+    invite.expires_at = get_utc_now() + timedelta(days=INVITE_EXPIRES_DAYS)
+    invite.opened_at = None
+    _send_public_form_invite(link, invite, token, account.first_name, _form_base_url(request))
+    db.commit()
+    return {"status": "success", "invite_status": invite.status}
+
+@app.get("/api/public-forms/submissions")
+def get_public_form_submissions(session_token: str, table_local_id: Optional[int] = None, db: Session = Depends(get_db)):
+    account = _session_account(session_token, db)
+    cutoff = get_utc_now() - timedelta(hours=SUBMISSION_PURGE_AFTER_HOURS)
+    stale_ids = [row[0] for row in db.query(PublicFormSubmission.id).join(PublicFormLink, PublicFormSubmission.link_id == PublicFormLink.id).filter(PublicFormLink.account_id == account.id, PublicFormSubmission.fetched_at.isnot(None), PublicFormSubmission.fetched_at < cutoff).all()]
+    if stale_ids:
+        db.query(PublicFormSubmission).filter(PublicFormSubmission.id.in_(stale_ids)).delete(synchronize_session=False)
+
+    q = (db.query(PublicFormSubmission, PublicFormLink)
+         .join(PublicFormLink, PublicFormSubmission.link_id == PublicFormLink.id)
+         .filter(PublicFormLink.account_id == account.id, PublicFormSubmission.fetched_at.is_(None)))
+    if table_local_id is not None:
+        q = q.filter(PublicFormLink.table_local_id == table_local_id)
+    rows = q.order_by(PublicFormSubmission.submitted_at.asc()).limit(500).all()
+
+    batch_id = secrets.token_hex(16)
+    out = []
+    for s, link in rows:
+        s.fetched_at = get_utc_now()
+        s.fetch_batch_id = batch_id
+        out.append({
+            "id": s.id, "link_id": s.link_id, "table_local_id": link.table_local_id,
+            "values": json.loads(s.values_json), "media": json.loads(s.media_json) if s.media_json else {},
+            "submitted_at": _iso(s.submitted_at),
+        })
+    db.commit()
+    return {"status": "success", "submissions": out, "fetch_batch_id": batch_id}
+
+@app.post("/api/public-forms/submissions/ack")
+def ack_public_form_submissions(req: AckPublicFormSubmissionsRequest, db: Session = Depends(get_db)):
+    account = _session_account(req.session_token, db)
+    if not req.submission_ids:
+        return {"status": "success", "deleted": 0}
+    own_link_ids = db.query(PublicFormLink.id).filter(PublicFormLink.account_id == account.id)
+    deleted = db.query(PublicFormSubmission).filter(
+        PublicFormSubmission.id.in_(req.submission_ids),
+        PublicFormSubmission.link_id.in_(own_link_ids),
+    ).delete(synchronize_session=False)
+    db.commit()
+    return {"status": "success", "deleted": deleted}
+
+# ═══════════════════════════════════════════════════════════
+# FORMULAIRES PUBLICS — page et soumission (navigateur, sans compte)
+# ═══════════════════════════════════════════════════════════
+def _resolve_public_form_token(token: str, db: Session):
+    """Resolves a raw URL token to (link, invite). `invite` is None for an
+    'open' link's own token; for a 'closed' link it's the one matching
+    personal invite, only if still usable (not revoked/expired/submitted).
+    Returns (None, None) if the token resolves to nothing usable."""
+    token_hash = public_forms.hash_token(token)
+    link = db.query(PublicFormLink).filter(PublicFormLink.token_hash == token_hash, PublicFormLink.is_active == True).first()
+    if link:
+        return link, None
+    invite = db.query(PublicFormInvite).filter(PublicFormInvite.token_hash == token_hash).first()
+    if invite and invite.status not in ("revoked", "expired", "submitted") and invite.expires_at > get_utc_now():
+        link = db.query(PublicFormLink).filter(PublicFormLink.id == invite.link_id, PublicFormLink.is_active == True).first()
+        if link:
+            return link, invite
+    return None, None
+
+def _invalid_form_link_page(status_code: int = 404) -> HTMLResponse:
+    return HTMLResponse(public_forms.render_result_html("Ce lien est invalide, expiré ou a déjà été utilisé.", ok=False), status_code=status_code)
+
+@app.get("/f/{token}", response_class=HTMLResponse)
+def public_form_page(token: str, request: Request, db: Session = Depends(get_db)):
+    check_rate_limit(f"form-view:{_client_ip(request)}", window_sec=60, max_requests=FORM_VIEW_RATE_MAX)
+    link, invite = _resolve_public_form_token(token, db)
+    if not link:
+        return _invalid_form_link_page()
+    if invite and not invite.opened_at:
+        invite.opened_at = get_utc_now()
+        if invite.status == "sent":
+            invite.status = "opened"
+        db.commit()
+    schema = json.loads(link.schema_json)
+    return HTMLResponse(public_forms.render_form_html(link, schema, token))
+
+@app.post("/f/{token}/submit", response_class=HTMLResponse)
+async def public_form_submit(token: str, request: Request, db: Session = Depends(get_db)):
+    ip = _client_ip(request)
+    link, invite = _resolve_public_form_token(token, db)
+    if not link:
+        # Also covers a closed invite that was already used:
+        # _resolve_public_form_token excludes a 'submitted' invite already.
+        return _invalid_form_link_page()
+
+    form = await request.form()
+    if link.mode == "open":
+        try:
+            check_rate_limit(f"form-submit:{ip}", window_sec=FORM_SUBMIT_RATE_WINDOW_SEC, max_requests=FORM_SUBMIT_RATE_MAX_OPEN)
+        except HTTPException:
+            return HTMLResponse(public_forms.render_result_html("Trop de réponses envoyées depuis cette adresse. Réessayez plus tard.", ok=False), status_code=429)
+        if public_forms.TURNSTILE_SECRET_KEY:
+            cf_token = str(form.get("cf-turnstile-response", ""))
+            if not cf_token or not public_forms.verify_turnstile(cf_token, ip):
+                schema = json.loads(link.schema_json)
+                return HTMLResponse(public_forms.render_form_html(link, schema, token, error="Vérification anti-robot échouée, réessayez."), status_code=400)
+
+    schema = json.loads(link.schema_json)
+    fields, files = {}, {}
+    for col in schema:
+        key = str(col["id"])
+        if col["type"] == "image":
+            upload = form.get(f"file_{key}")
+            if upload is not None and hasattr(upload, "read"):
+                content = await upload.read()
+                if content:
+                    files[key] = content
+        else:
+            val = form.get(f"f_{key}")
+            if val is not None:
+                fields[key] = str(val)
+
+    values, media, errors = public_forms.validate_submission(schema, fields, files)
+    if errors:
+        return HTMLResponse(public_forms.render_form_html(link, schema, token, error=" ".join(errors)), status_code=422)
+
+    media_b64 = {k: base64.b64encode(v).decode() for k, v in media.items()}
+    db.add(PublicFormSubmission(
+        link_id=link.id, invite_id=invite.id if invite else None,
+        values_json=json.dumps(values, ensure_ascii=False),
+        media_json=json.dumps(media_b64) if media_b64 else "",
+        submitted_ip=ip[:64],
+    ))
+    link.last_submission_at = get_utc_now()
+    if invite:
+        invite.status = "submitted"
+        invite.submitted_at = get_utc_now()
+    db.commit()
+    return HTMLResponse(public_forms.render_result_html("Votre réponse a été enregistrée. Merci !", ok=True))
+
 @app.post("/api/admin/session")
 def admin_open_session(req: AdminSessionRequest, request: Request):
     """Exchanges the admin key for a short-lived token (8 h) so the web
@@ -1229,7 +1679,7 @@ def admin_open_session(req: AdminSessionRequest, request: Request):
 @app.get("/api/admin/plans", dependencies=[Depends(require_admin_key)])
 def admin_get_plans(db: Session = Depends(get_db)):
     plans = db.query(LicensePlan).order_by(LicensePlan.display_order.asc()).all()
-    return [{"id": p.id, "code": p.code, "name": p.name, "description": p.description or "", "price_monthly_usd": float(p.price_monthly_usd or 0), "price_yearly_usd": float(p.price_yearly_usd or 0), "max_tables": p.max_tables, "max_rows_per_table": p.max_rows_per_table, "allow_export": bool(p.allow_export), "allow_cloud_backup": bool(p.allow_cloud_backup), "allow_bulk_export": bool(p.allow_bulk_export), "allow_merge_tables": bool(p.allow_merge_tables), "allow_custom_branding": bool(p.allow_custom_branding), "allow_reminders": bool(p.allow_reminders), "max_devices": p.max_devices, "is_active": bool(p.is_active), "display_order": p.display_order} for p in plans]
+    return [{"id": p.id, "code": p.code, "name": p.name, "description": p.description or "", "price_monthly_usd": float(p.price_monthly_usd or 0), "price_yearly_usd": float(p.price_yearly_usd or 0), "max_tables": p.max_tables, "max_rows_per_table": p.max_rows_per_table, "allow_export": bool(p.allow_export), "allow_cloud_backup": bool(p.allow_cloud_backup), "allow_bulk_export": bool(p.allow_bulk_export), "allow_merge_tables": bool(p.allow_merge_tables), "allow_custom_branding": bool(p.allow_custom_branding), "allow_reminders": bool(p.allow_reminders), "allow_public_forms": bool(p.allow_public_forms), "max_devices": p.max_devices, "is_active": bool(p.is_active), "display_order": p.display_order} for p in plans]
 
 @app.put("/api/admin/plans/{code}", dependencies=[Depends(require_admin_key)])
 def admin_update_plan(code: str, req: UpdatePlanRequest, request: Request, db: Session = Depends(get_db)):

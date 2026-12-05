@@ -1083,6 +1083,12 @@ def auth_register(req: RegisterRequest, request: Request, db: Session = Depends(
         email = _normalize_email(req.email)
         if not _validate_email(email) or len(req.password) < 8:
             raise HTTPException(400, "Email invalide ou mot de passe trop court.")
+        # Unlike every other public auth route, this one had no limit at
+        # all: nothing stopped a bot (or a crawler re-testing the app)
+        # from mass-creating accounts, each firing a real verification
+        # email. Same shape as forgot-password's: per-address and per-IP.
+        check_rate_limit(f"register:{email}", window_sec=600, max_requests=1)
+        check_rate_limit(f"register-ip:{_client_ip(request)}", window_sec=600, max_requests=5)
         if db.query(Account).filter(Account.email == email).first():
             raise HTTPException(409, "Email déjà utilisé.")
         def_val, def_unit, _ = _get_default_trial_config(db)

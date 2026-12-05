@@ -589,7 +589,7 @@ function planModal(p,count,after){
   const flags={}; const flagRow=([k,l])=>h("label",{class:"check"},flags[k]=h("input",{type:"checkbox",checked:!!p[k]}),l);
   const active=h("input",{type:"checkbox",checked:!!p.is_active});
   const play=h("input",{type:"checkbox",checked:false,disabled:true}); const playNote=h("span",{class:"small muted"});
-  api("/api/admin/play/status").then(s=>{ if(s.configured){ play.disabled=false; play.checked=true; } else playNote.textContent="(Google Play n'est pas encore configuré sur le serveur)"; }).catch(()=>{});
+  api("/api/admin/play/status").then(s=>{ if(s.configured){ play.disabled=false; } else playNote.textContent="(Google Play n'est pas encore configuré sur le serveur)"; }).catch(()=>{});
   modal({title:`Modifier « ${p.name} »`,body:h("div",{class:"stack"},
     count?h("div",{class:"notice warn"},icon("alert"),`Ce plan est utilisé par ${nf.format(count)} compte(s) : les changements de limites leur sont appliqués immédiatement.`):null,
     h("label",{class:"f"},"Nom",f.name),h("label",{class:"f"},"Description",f.description),

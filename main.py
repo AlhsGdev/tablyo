@@ -1067,11 +1067,16 @@ def auth_login(req: LoginRequest, db: Session = Depends(get_db)):
         raise HTTPException(500, str(e))
 
 @app.post("/api/auth/forgot-password")
-def auth_forgot_password(req: ForgotPasswordRequest, db: Session = Depends(get_db)):
+def auth_forgot_password(req: ForgotPasswordRequest, request: Request, db: Session = Depends(get_db)):
     email = _normalize_email(req.email)
-    # A real email is sent below: at most 3 every 10 minutes per address,
-    # whoever asks (this is unauthenticated, by design).
-    check_rate_limit(f"forgot:{email}", window_sec=600, max_requests=3)
+    # A real email is sent below, to anyone who asks (this is
+    # unauthenticated, by design: it must not reveal whether the address
+    # has an account). At most 1 every 10 minutes per address, so one
+    # address cannot be harassed with repeat codes; at most 5 every 10
+    # minutes per caller IP, so one source cannot do that to many
+    # addresses at once.
+    check_rate_limit(f"forgot:{email}", window_sec=600, max_requests=1)
+    check_rate_limit(f"forgot-ip:{_client_ip(request)}", window_sec=600, max_requests=5)
     account = db.query(Account).filter(Account.email == email).first()
     if account:
         otp_code = ''.join(random.choices(string.digits, k=6))

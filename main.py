@@ -1639,6 +1639,28 @@ def bulk_revoke_public_form_links(req: BulkPublicFormLinksRequest, db: Session =
     db.commit()
     return {"status": "success", "revoked": len(links)}
 
+@app.post("/api/public-forms/links/{link_id}/delete")
+def delete_public_form_link(link_id: int, req: PublicFormSessionRequest, db: Session = Depends(get_db)):
+    account = _session_account(req.session_token, db)
+    link = db.query(PublicFormLink).filter(PublicFormLink.id == link_id, PublicFormLink.account_id == account.id).first()
+    if not link: raise HTTPException(404, "Lien introuvable.")
+    db.delete(link)
+    db.commit()
+    return {"status": "success"}
+
+@app.post("/api/public-forms/links/bulk-delete")
+def bulk_delete_public_form_links(req: BulkPublicFormLinksRequest, db: Session = Depends(get_db)):
+    account = _session_account(req.session_token, db)
+    if not req.link_ids:
+        return {"status": "success", "deleted": 0}
+    links = db.query(PublicFormLink).filter(
+        PublicFormLink.account_id == account.id, PublicFormLink.id.in_(req.link_ids),
+    ).all()
+    for link in links:
+        db.delete(link)
+    db.commit()
+    return {"status": "success", "deleted": len(links)}
+
 @app.post("/api/public-forms/links/{link_id}/update")
 def update_public_form_link(link_id: int, req: UpdatePublicFormLinkRequest, db: Session = Depends(get_db)):
     account = _session_account(req.session_token, db)

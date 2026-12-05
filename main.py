@@ -462,6 +462,20 @@ class PublicFormSubmission(Base):
     fetched_at = Column(DateTime, nullable=True)
     fetch_batch_id = Column(String(64), nullable=True)
 
+class UserMessage(Base):
+    """A contact message ('souci') or an in-app rating/feedback ('avis').
+    Neither goes to the Play Store: only this admin ever reads them."""
+    __tablename__ = "user_messages"
+    id = Column(Integer, primary_key=True)
+    account_id = Column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False, index=True)
+    kind = Column(String(10), nullable=False, index=True)  # contact|feedback
+    email = Column(String(255), default="")
+    subject = Column(String(200), default="")
+    message = Column(Text, nullable=False)
+    rating = Column(Integer, nullable=True)  # feedback only, 1-5
+    status = Column(String(12), default="new")  # new|read|archived
+    created_at = Column(DateTime, default=get_utc_now)
+
 # ═══════════════════════════════════════════════════════════
 # MIGRATIONS
 # ═══════════════════════════════════════════════════════════
@@ -598,6 +612,22 @@ migrations = [
      ")"),
     ("CREATE INDEX public_form_submissions.link_id",
      "CREATE INDEX IF NOT EXISTS ix_public_form_submissions_link ON public_form_submissions(link_id)"),
+    ("CREATE TABLE user_messages IF NOT EXISTS",
+     "CREATE TABLE IF NOT EXISTS user_messages ("
+     "  id SERIAL PRIMARY KEY,"
+     "  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,"
+     "  kind VARCHAR(10) NOT NULL,"
+     "  email VARCHAR(255) DEFAULT '',"
+     "  subject VARCHAR(200) DEFAULT '',"
+     "  message TEXT NOT NULL,"
+     "  rating INTEGER,"
+     "  status VARCHAR(12) DEFAULT 'new',"
+     "  created_at TIMESTAMP DEFAULT NOW()"
+     ")"),
+    ("CREATE INDEX user_messages.account_id",
+     "CREATE INDEX IF NOT EXISTS ix_user_messages_account ON user_messages(account_id)"),
+    ("CREATE INDEX user_messages.kind",
+     "CREATE INDEX IF NOT EXISTS ix_user_messages_kind ON user_messages(kind)"),
 ]
 
 for name, sql in migrations:
@@ -1576,6 +1606,69 @@ def ack_public_form_submissions(req: AckPublicFormSubmissionsRequest, db: Sessio
     ).delete(synchronize_session=False)
     db.commit()
     return {"status": "success", "deleted": deleted}
+
+# ═══════════════════════════════════════════════════════════
+# MESSAGES — contact ("souci") et avis internes, jamais sur le Store :
+# visibles seulement dans cet admin (onglet Messages).
+# ═══════════════════════════════════════════════════════════
+class ContactRequest(BaseModel):
+    session_token: str
+    subject: str = ""
+    message: str
+
+class FeedbackRequest(BaseModel):
+    session_token: str
+    rating: int
+    message: str = ""
+
+@app.post("/api/support/contact")
+def support_contact(req: ContactRequest, db: Session = Depends(get_db)):
+    account = _session_account(req.session_token, db)
+    message = req.message.strip()
+    if not message: raise HTTPException(400, "Message vide.")
+    check_rate_limit(f"contact:{account.id}", window_sec=3600, max_requests=5)
+    db.add(UserMessage(account_id=account.id, kind="contact", email=account.email, subject=req.subject.strip()[:200], message=message[:5000]))
+    db.commit()
+    return {"status": "success", "message": "Message envoyé."}
+
+@app.post("/api/support/feedback")
+def support_feedback(req: FeedbackRequest, db: Session = Depends(get_db)):
+    account = _session_account(req.session_token, db)
+    if req.rating < 1 or req.rating > 5: raise HTTPException(400, "Note invalide.")
+    check_rate_limit(f"feedback:{account.id}", window_sec=3600, max_requests=5)
+    db.add(UserMessage(account_id=account.id, kind="feedback", email=account.email, rating=req.rating, message=(req.message or "").strip()[:5000]))
+    db.commit()
+    return {"status": "success", "message": "Avis envoyé."}
+
+def _user_message_dict(m: "UserMessage") -> dict:
+    return {"id": m.id, "kind": m.kind, "email": m.email or "", "subject": m.subject or "", "message": m.message or "", "rating": m.rating, "status": m.status or "new", "created_at": _iso(m.created_at)}
+
+@app.get("/api/admin/messages", dependencies=[Depends(require_admin_key)])
+def admin_list_messages(kind: str = "", status: str = "", db: Session = Depends(get_db)):
+    q = db.query(UserMessage)
+    if kind: q = q.filter(UserMessage.kind == kind)
+    if status: q = q.filter(UserMessage.status == status)
+    items = q.order_by(UserMessage.created_at.desc()).limit(500).all()
+    return {"status": "success", "messages": [_user_message_dict(m) for m in items]}
+
+@app.post("/api/admin/messages/{message_id}/status", dependencies=[Depends(require_admin_key)])
+def admin_set_message_status(message_id: int, status: str, request: Request, db: Session = Depends(get_db)):
+    if status not in ("new", "read", "archived"): raise HTTPException(400, "Statut invalide.")
+    item = db.query(UserMessage).filter(UserMessage.id == message_id).first()
+    if not item: raise HTTPException(404, "Message introuvable.")
+    item.status = status
+    db.commit()
+    _audit(db, request, "message.status", message_id, status, target_type="user_message")
+    return {"status": "success"}
+
+@app.delete("/api/admin/messages/{message_id}", dependencies=[Depends(require_admin_key)])
+def admin_delete_message(message_id: int, request: Request, db: Session = Depends(get_db)):
+    item = db.query(UserMessage).filter(UserMessage.id == message_id).first()
+    if not item: raise HTTPException(404, "Message introuvable.")
+    db.delete(item)
+    db.commit()
+    _audit(db, request, "message.delete", message_id, "", target_type="user_message")
+    return {"status": "success", "message": "Supprimé."}
 
 # ═══════════════════════════════════════════════════════════
 # FORMULAIRES PUBLICS — page et soumission (navigateur, sans compte)

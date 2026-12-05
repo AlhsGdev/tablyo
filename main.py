@@ -1168,6 +1168,11 @@ def auth_forgot_password(req: ForgotPasswordRequest, request: Request, db: Sessi
     check_rate_limit(f"forgot:{email}", window_sec=600, max_requests=1)
     check_rate_limit(f"forgot-ip:{_client_ip(request)}", window_sec=600, max_requests=5)
     account = db.query(Account).filter(Account.email == email).first()
+    # Logged either way (account found or not) so the admin console's Audit
+    # tab shows who is hitting this public, unauthenticated endpoint and
+    # from which IP — the only way to tell a real "forgot password" from
+    # repeated, unexplained requests without digging through Render logs.
+    _audit(db, request, "auth.forgot_password_requested", account.id if account else None, email, target_type="account")
     if account:
         otp_code = ''.join(random.choices(string.digits, k=6))
         expires_at = get_utc_now() + timedelta(minutes=15)
@@ -1179,7 +1184,6 @@ def auth_forgot_password(req: ForgotPasswordRequest, request: Request, db: Sessi
         set_config(f"reset_expires_{email}", expires_at.isoformat())
         db.commit()
         _send_reset_email(email, otp_code)
-        print(f"🔑 [RESET PASSWORD] Code pour {email} : {otp_code}")
     return {"status": "success", "message": "Si cet email existe, un code a été envoyé."}
 
 @app.post("/api/auth/reset-password")

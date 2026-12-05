@@ -253,7 +253,7 @@ function envBadge(){ const h=location.hostname; if(h==="localhost"||h==="127.0.0
 /* ───────── libellés ───────── */
 const STATUS = {trial:["Essai","b-info"],paid:["Payant","b-ok"],expired:["Expiré","b-warn"],disabled:["Désactivé","b-bad"]};
 const SOURCE = {play_store:"Google Play",admin:"Accordé à la main",trial:"Essai gratuit"};
-const ACTIONS = {"account.play_purchase":"Abonnement Google Play","plan.sync_play":"Prix envoyés à Google Play","plan.sync_play_check":"Prix vérifiés (Google Play)","plan.sync_play_failed":"Envoi à Google Play refusé","org.create":"Entreprise créée","org.update":"Entreprise modifiée","org.owner_create":"Responsable créé","org.member_add":"Employé ajouté","org.member_remove":"Employé retiré","org.member_password":"Mot de passe d'un employé changé","org.seats_full":"Postes atteints","account.grant":"Accès accordé","account.extend":"Durée prolongée","account.reset_trial":"Remis en essai","account.update":"Infos modifiées","account.note":"Note modifiée","account.enable":"Compte activé","account.disable":"Compte désactivé","account.delete":"Compte supprimé","device.revoke":"Appareil révoqué","devices.reset":"Appareils dissociés","bulk.extend":"Lot : prolongation","bulk.activate":"Lot : activation","bulk.deactivate":"Lot : désactivation","bulk.reset_devices":"Lot : appareils dissociés","accounts.export":"Export CSV","plan.update":"Plan modifié","benefits.update":"Avantages des plans modifiés","news.create":"Actualité publiée","news.update":"Actualité modifiée","news.delete":"Actualité supprimée","config.default_trial":"Essai par défaut modifié","message.status":"Statut d'un message modifié","message.delete":"Message supprimé"};
+const ACTIONS = {"account.play_purchase":"Abonnement Google Play","plan.sync_play":"Prix envoyés à Google Play","plan.sync_play_check":"Prix vérifiés (Google Play)","plan.sync_play_failed":"Envoi à Google Play refusé","org.create":"Entreprise créée","org.update":"Entreprise modifiée","org.owner_create":"Responsable créé","org.member_add":"Employé ajouté","org.member_remove":"Employé retiré","org.member_password":"Mot de passe d'un employé changé","org.seats_full":"Postes atteints","account.create":"Compte créé à la main","account.grant":"Accès accordé","account.extend":"Durée prolongée","account.reset_trial":"Remis en essai","account.update":"Infos modifiées","account.note":"Note modifiée","account.enable":"Compte activé","account.disable":"Compte désactivé","account.delete":"Compte supprimé","device.revoke":"Appareil révoqué","devices.reset":"Appareils dissociés","bulk.extend":"Lot : prolongation","bulk.activate":"Lot : activation","bulk.deactivate":"Lot : désactivation","bulk.reset_devices":"Lot : appareils dissociés","accounts.export":"Export CSV","plan.update":"Plan modifié","benefits.update":"Avantages des plans modifiés","news.create":"Actualité publiée","news.update":"Actualité modifiée","news.delete":"Actualité supprimée","config.default_trial":"Essai par défaut modifié","message.status":"Statut d'un message modifié","message.delete":"Message supprimé"};
 function statusBadge(a){ const [t,c]=STATUS[a.status]||["?","b-mute"]; return h("span",{class:"badge "+c},t); }
 function planName(code){ const p=S.plans.find(x=>x.code===code); return p?p.name:(code||"—"); }
 function srcText(a){ return SOURCE[a.source]||a.source; }
@@ -373,7 +373,8 @@ async function viewAccounts(box){
   const sortSel=h("select",{"aria-label":"Tri",onchange:e=>{[A.sort,A.dir]=e.target.value.split(":");A.page=1;load();}},
     [["created_at:desc","Plus récents"],["created_at:asc","Plus anciens"],["expires_at:asc","Expiration proche"],["last_login_at:desc","Dernière connexion"],["email:asc","E-mail A→Z"]].map(([v,l])=>h("option",{value:v,selected:v===A.sort+":"+A.dir},l)));
   box.replaceChildren(h("div",{class:"stack",style:{gap:"14px"}},
-    h("div",{class:"row wrap"},h("h1",null,"Comptes"),h("span",{class:"muted",id:"acccount"}),h("button",{class:"btn right",onclick:exportCsv},icon("download"),"Exporter CSV")),
+    h("div",{class:"row wrap"},h("h1",null,"Comptes"),h("span",{class:"muted",id:"acccount"}),
+      h("div",{class:"right row"},h("button",{class:"btn",onclick:()=>createAccountModal(load)},icon("plus"),"Créer un compte"),h("button",{class:"btn",onclick:exportCsv},icon("download"),"Exporter CSV"))),
     h("div",{class:"toolbar"},h("div",{class:"search"},icon("search"),search),h("div",{style:{width:"170px"}},planSel),h("div",{style:{width:"190px"}},sortSel)),chips,bulk,list,pager));
   async function load(){
     list.replaceChildren(loading());
@@ -413,6 +414,26 @@ async function viewAccounts(box){
   }
   async function exportCsv(){ try{ const p=new URLSearchParams({q:A.q,status:A.status,plan:A.plan}); const r=await api("/api/admin/accounts/export.csv?"+p,{blob:true}); const b=await r.blob(); const u=URL.createObjectURL(b); const a=h("a",{href:u,download:"tablyo-comptes.csv"}); document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(u),2000); toast("Export CSV téléchargé"); }catch(e){ toast(e.message,true); } }
   S.reloadAccounts=load; load();
+}
+
+function createAccountModal(after){
+  const f={email:h("input",{type:"email",autocomplete:"off"}),pw:h("input",{type:"text",autocomplete:"off",placeholder:"8 caractères minimum"}),
+    first:h("input",{type:"text"}),last:h("input",{type:"text"}),val:h("input",{type:"number",min:1,inputMode:"numeric",value:1})};
+  const plan=h("select",null,[["trial","Essai"]].concat(S.plans.map(p=>[p.code,p.name])).map(([v,l])=>h("option",{value:v},l)));
+  const unit=h("select",null,UNITS.map(u=>h("option",{value:u,selected:u==="Ans"},u)));
+  modal({title:"Créer un compte",body:h("div",{class:"stack"},
+    h("p",{class:"small muted",style:{margin:0}},"Compte déjà confirmé, sans e-mail envoyé : pour un testeur Google Play ou tout autre compte créé à la main."),
+    h("div",{class:"row"},h("label",{class:"f grow"},"Prénom",f.first),h("label",{class:"f grow"},"Nom",f.last)),
+    h("label",{class:"f"},"E-mail",f.email),h("label",{class:"f"},"Mot de passe",f.pw),
+    h("div",{class:"row"},h("label",{class:"f grow"},"Plan",plan),h("label",{class:"f grow"},"Durée d'accès",h("div",{class:"row",style:{gap:"8px"}},f.val,unit))))
+    ,buttons:[{label:"Annuler",close:true},{label:"Créer",kind:"primary",run:async()=>{
+      const email=f.email.value.trim();
+      if(!email||f.pw.value.length<8){toast("E-mail et mot de passe (8 caractères) obligatoires.",true);return false;}
+      try{
+        await api("/api/admin/accounts/create",{method:"POST",body:{email,password:f.pw.value,first_name:f.first.value.trim(),last_name:f.last.value.trim(),plan_code:plan.value,duration_val:parseInt(f.val.value,10)||1,duration_unit:unit.value}});
+        toast("Compte créé"); after();
+      }catch(e){ toast(e.message,true); return false; }
+    }}]});
 }
 
 /* ───────── fiche compte ───────── */

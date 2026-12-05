@@ -216,11 +216,15 @@ def _css(accent_hex: str, layout_key: str, theme_variant: str) -> str:
 body {{ margin: 0; background: {bg}; color: {text}; font-family: 'Inter', Arial, sans-serif; }}
 .wrap {{ max-width: 560px; margin: 0 auto; padding: 24px 16px 48px; }}
 .header {{ padding: 28px 24px; border-radius: 20px; margin-bottom: 20px; }}
-.layout-classic .header, .layout-minimal .header {{ background: {card_bg}; border: 1px solid {border}; text-align: center; }}
-.layout-banner .header, .layout-bold .header {{ background: {accent}; color: #fff; text-align: center; }}
-.layout-split .header {{ background: {card_bg}; border: 1px solid {border}; border-left: 6px solid {accent}; text-align: left; }}
-.layout-sidebar .header {{ background: {card_bg}; border: 1px solid {border}; border-top: 6px solid {accent}; text-align: left; }}
+.layout-classic .header, .layout-split .header, .layout-sidebar .header {{ background: {card_bg}; border: 1px solid {border}; }}
+.layout-classic .header {{ text-align: center; }}
+.layout-split .header {{ text-align: left; border-left: 6px solid {accent}; }}
+.layout-sidebar .header {{ text-align: left; border-top: 6px solid {accent}; }}
+.layout-minimal .header {{ background: transparent; border: none; border-radius: 0; text-align: center; padding: 8px 4px 24px; margin-bottom: 8px; }}
+.layout-banner .header {{ background: {accent}; color: #fff; text-align: center; }}
+.layout-bold .header {{ background: {accent}; color: #fff; text-align: center; border-radius: 0; margin: -24px -16px 24px; padding: 40px 24px; }}
 .header h1 {{ font-family: 'Manrope', Arial, sans-serif; font-size: 22px; margin: 0 0 6px; }}
+.layout-bold .header h1 {{ font-size: 27px; }}
 .header p {{ margin: 0; color: inherit; opacity: .85; font-size: 14px; }}
 .layout-classic .header p, .layout-split .header p, .layout-sidebar .header p, .layout-minimal .header p {{ color: {muted}; opacity: 1; }}
 .logo {{ max-height: 48px; max-width: 160px; margin-bottom: 12px; }}
@@ -235,7 +239,8 @@ canvas.sig {{ width: 100%; height: 160px; border-radius: 14px; border: 1px solid
 button.submit {{ width: 100%; padding: 14px; border-radius: 14px; border: none; background: {accent}; color: #fff; font-size: 16px; font-weight: 700; cursor: pointer; margin-top: 8px; }}
 .err {{ background: #FCE8E6; color: #8A2E25; border-radius: 12px; padding: 10px 14px; margin-bottom: 16px; font-size: 14px; }}
 .ok {{ text-align: center; padding: 48px 24px; }}
-.foot {{ text-align: center; font-size: 12px; color: {muted}; margin-top: 20px; }}
+.foot {{ text-align: center; font-size: 12px; color: {muted}; margin-top: 28px; padding-top: 16px; border-top: 1px solid {border}; }}
+.foot strong {{ color: {text}; }}
 .cf-turnstile {{ margin-bottom: 16px; }}
 """
 
@@ -322,6 +327,9 @@ def render_form_html(link, schema: list, token_plain: str, *, error: str = None)
     intro = html.escape(_tone_intro(link.tone, link.intro_text or ""))
     logo_html = f'<img class="logo" src="data:image/png;base64,{link.logo_base64}">' if link.logo_base64 else ""
     err_html = f'<div class="err">{html.escape(error)}</div>' if error else ""
+    brand = html.escape(getattr(link, "brand_name", "") or "")
+    foot_html = (f"Formulaire de <strong>{brand}</strong> · propulsé par Tablyo" if brand
+                 else "Formulaire généré par Tablyo")
     fields_html = "".join(_render_field(c, link.mode) for c in schema)
     turnstile_html = ""
     turnstile_script = ""
@@ -344,7 +352,7 @@ def render_form_html(link, schema: list, token_plain: str, *, error: str = None)
       <button class="submit" type="submit">Envoyer</button>
     </form>
   </div>
-  <div class="foot">Formulaire généré par Tablyo</div>
+  <div class="foot">{foot_html}</div>
 </div>
 <script>{_SIGNATURE_JS}</script>
 """

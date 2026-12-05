@@ -444,6 +444,7 @@ class PublicFormLink(Base):
     token_hash = Column(String(64), unique=True, nullable=True, index=True)  # mode 'open' only
     schema_json = Column(Text, nullable=False)  # [{id,name,type,required,options}]
     title = Column(String(150), default="")
+    brand_name = Column(String(150), default="")
     intro_text = Column(Text, default="")
     accent_hex = Column(String(7), default="#0E7C86")
     logo_base64 = Column(Text, nullable=True)
@@ -600,6 +601,7 @@ migrations = [
      "  revoked_at TIMESTAMP,"
      "  last_submission_at TIMESTAMP"
      ")"),
+    ("ALTER public_form_links.brand_name", "ALTER TABLE public_form_links ADD COLUMN IF NOT EXISTS brand_name VARCHAR(150) DEFAULT ''"),
     ("CREATE INDEX public_form_links.account_id",
      "CREATE INDEX IF NOT EXISTS ix_public_form_links_account ON public_form_links(account_id)"),
     ("CREATE INDEX public_form_links.token_hash",
@@ -1486,6 +1488,21 @@ class CreatePublicFormLinkRequest(BaseModel):
 class PublicFormSessionRequest(BaseModel):
     session_token: str
 
+class UpdatePublicFormLinkRequest(BaseModel):
+    session_token: str
+    title: str = Field("", max_length=150)
+    intro_text: str = ""
+    accent_hex: str = Field("#0E7C86", max_length=7)
+    logo_base64: Optional[str] = None
+    layout_key: str = Field("classic", max_length=30)
+    theme_variant: str = Field("light", max_length=10)
+    tone: str = Field("formal", max_length=10)
+    brand_name: str = Field("", max_length=150)
+
+class BulkPublicFormLinksRequest(BaseModel):
+    session_token: str
+    link_ids: List[int]
+
 class AckPublicFormSubmissionsRequest(BaseModel):
     session_token: str
     submission_ids: List[int]
@@ -1499,6 +1516,10 @@ def _public_form_link_dict(l: "PublicFormLink", db: Session) -> dict:
         "id": l.id, "table_local_id": l.table_local_id, "table_name": l.table_name, "mode": l.mode,
         "title": l.title or "", "is_active": bool(l.is_active), "created_at": _iso(l.created_at),
         "revoked_at": _iso(l.revoked_at), "last_submission_at": _iso(l.last_submission_at),
+        "intro_text": l.intro_text or "", "accent_hex": l.accent_hex or "#0E7C86",
+        "logo_base64": l.logo_base64, "layout_key": l.layout_key or "classic",
+        "theme_variant": l.theme_variant or "light", "tone": l.tone or "formal",
+        "brand_name": l.brand_name or "",
         "invites": [{
             "id": i.id, "email": i.email, "status": i.status, "sent_at": _iso(i.sent_at),
             "opened_at": _iso(i.opened_at), "submitted_at": _iso(i.submitted_at),
@@ -1539,9 +1560,9 @@ def create_public_form_link(req: CreatePublicFormLinkRequest, request: Request, 
     link = PublicFormLink(
         account_id=account.id, table_local_id=req.table_local_id, table_name=req.table_name[:120],
         mode=req.mode, schema_json=json.dumps(schema, ensure_ascii=False), title=req.title[:150],
-        intro_text=req.intro_text, accent_hex=req.accent_hex[:7] or "#0E7C86", logo_base64=req.logo_base64,
-        layout_key=req.layout_key[:30] or "classic", theme_variant=req.theme_variant[:10] or "light",
-        tone=req.tone[:10] or "formal",
+        brand_name=req.brand_name[:150], intro_text=req.intro_text, accent_hex=req.accent_hex[:7] or "#0E7C86",
+        logo_base64=req.logo_base64, layout_key=req.layout_key[:30] or "classic",
+        theme_variant=req.theme_variant[:10] or "light", tone=req.tone[:10] or "formal",
     )
     db.add(link)
     db.flush()  # assigns link.id before it's referenced below
@@ -1598,6 +1619,53 @@ def revoke_public_form_link(link_id: int, req: PublicFormSessionRequest, db: Ses
     link.revoked_at = get_utc_now()
     db.commit()
     return {"status": "success"}
+
+@app.post("/api/public-forms/links/bulk-revoke")
+def bulk_revoke_public_form_links(req: BulkPublicFormLinksRequest, db: Session = Depends(get_db)):
+    account = _session_account(req.session_token, db)
+    if not req.link_ids:
+        return {"status": "success", "revoked": 0}
+    links = db.query(PublicFormLink).filter(
+        PublicFormLink.account_id == account.id, PublicFormLink.id.in_(req.link_ids),
+    ).all()
+    now = get_utc_now()
+    for link in links:
+        link.is_active = False
+        link.revoked_at = now
+    db.commit()
+    return {"status": "success", "revoked": len(links)}
+
+@app.post("/api/public-forms/links/{link_id}/update")
+def update_public_form_link(link_id: int, req: UpdatePublicFormLinkRequest, db: Session = Depends(get_db)):
+    account = _session_account(req.session_token, db)
+    link = db.query(PublicFormLink).filter(PublicFormLink.id == link_id, PublicFormLink.account_id == account.id).first()
+    if not link: raise HTTPException(404, "Lien introuvable.")
+    link.title = req.title[:150]
+    link.intro_text = req.intro_text
+    link.accent_hex = req.accent_hex[:7] or "#0E7C86"
+    link.logo_base64 = req.logo_base64
+    link.layout_key = req.layout_key[:30] or "classic"
+    link.theme_variant = req.theme_variant[:10] or "light"
+    link.tone = req.tone[:10] or "formal"
+    link.brand_name = req.brand_name[:150]
+    db.commit()
+    return {"status": "success", "link": _public_form_link_dict(link, db)}
+
+@app.post("/api/public-forms/links/{link_id}/regenerate")
+def regenerate_public_form_link(link_id: int, req: PublicFormSessionRequest, request: Request, db: Session = Depends(get_db)):
+    """Only for a mode='open' link: rotates its token so a new shareable URL
+    can be issued. The old URL stops working immediately — the plain token
+    is never stored, only its hash, so there is no other way to re-show it."""
+    account = _session_account(req.session_token, db)
+    link = db.query(PublicFormLink).filter(PublicFormLink.id == link_id, PublicFormLink.account_id == account.id).first()
+    if not link: raise HTTPException(404, "Lien introuvable.")
+    if link.mode != "open": raise HTTPException(400, "Seul un lien ouvert peut être régénéré.")
+    if not link.is_active: raise HTTPException(400, "Ce lien est révoqué.")
+    token = public_forms.generate_token()
+    link.token_hash = public_forms.hash_token(token)
+    db.commit()
+    base_url = _form_base_url(request)
+    return {"status": "success", "url": f"{base_url}/f/{token}"}
 
 @app.post("/api/public-forms/invites/{invite_id}/revoke")
 def revoke_public_form_invite(invite_id: int, req: PublicFormSessionRequest, db: Session = Depends(get_db)):

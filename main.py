@@ -171,6 +171,20 @@ def _send_reset_email(to_email: str, otp_code: str) -> bool:
         print(f"❌ [EMAIL ERROR] Exception : {e}")
         return False
 
+def _send_verify_email(to_email: str, verify_url: str) -> bool:
+    html_content = f"""
+    <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 10px;">
+        <h2 style="color: #0E7C86; text-align: center;">Tablyo</h2>
+        <p>Bonjour,</p>
+        <p>Merci de votre inscription. Confirmez votre adresse e-mail pour activer votre compte :</p>
+        <div style="text-align: center; margin: 24px 0;">
+            <a href="{verify_url}" style="background: #0E7C86; color: #fff; text-decoration: none; padding: 12px 28px; border-radius: 10px; font-weight: bold; display: inline-block;">Confirmer mon e-mail</a>
+        </div>
+        <p style="color: #64748B; font-size: 12px;">Ce lien est valable 7 jours. Si vous n'êtes pas à l'origine de cette inscription, ignorez cet email.</p>
+    </div>
+    """
+    return _send_html_email(to_email, "Confirmez votre e-mail - Tablyo", html_content)
+
 def _send_html_email(to_email: str, subject: str, html_content: str) -> bool:
     """Same Brevo HTTP API as _send_reset_email, for a caller-supplied
     subject/body (public-form invitations)."""
@@ -368,6 +382,12 @@ class Account(Base):
     # the organization; the owner adds and removes the employees.
     organization_id = Column(Integer, ForeignKey("organizations.id", ondelete="SET NULL"), nullable=True, index=True)
     org_role = Column(String(10), nullable=True)  # owner | member
+    # Email verification: True by default so existing rows and admin-created
+    # accounts (org owners, the admin "create account" button) are never
+    # blocked by it -- only auth_register sets it False.
+    email_verified = Column(Boolean, default=True)
+    email_verify_token = Column(String(64), nullable=True, index=True)
+    email_verify_expires = Column(DateTime, nullable=True)
 
 class Organization(Base):
     __tablename__ = "organizations"
@@ -550,6 +570,11 @@ migrations = [
      ")"),
     ("ALTER accounts.organization_id", "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS organization_id INTEGER REFERENCES organizations(id) ON DELETE SET NULL"),
     ("ALTER accounts.org_role", "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS org_role VARCHAR(10)"),
+    ("ALTER accounts.email_verified", "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS email_verified BOOLEAN DEFAULT TRUE"),
+    ("ALTER accounts.email_verify_token", "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS email_verify_token VARCHAR(64)"),
+    ("ALTER accounts.email_verify_expires", "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS email_verify_expires TIMESTAMP"),
+    ("CREATE INDEX accounts.email_verify_token",
+     "CREATE INDEX IF NOT EXISTS ix_accounts_email_verify_token ON accounts(email_verify_token)"),
     ("Plan business -> enterprise (hidden, given by the admin)",
      "UPDATE license_plans SET code = 'enterprise', name = 'Entreprise', description = 'Sur devis - postes à la carte', is_active = FALSE WHERE code = 'business' AND NOT EXISTS (SELECT 1 FROM license_plans WHERE code = 'enterprise')"),
     ("Accounts business -> enterprise", "UPDATE accounts SET plan_code = 'enterprise' WHERE plan_code = 'business'"),
@@ -936,6 +961,9 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=False,
 class ForgotPasswordRequest(BaseModel):
     email: str = Field(..., min_length=5, max_length=255)
 
+class ResendVerificationRequest(BaseModel):
+    email: str = Field(..., min_length=5, max_length=255)
+
 class ResetPasswordRequest(BaseModel):
     email: str = Field(..., min_length=5, max_length=255)
     otp_code: str = Field(..., min_length=6, max_length=6)
@@ -1048,7 +1076,7 @@ class AdminBulkRequest(BaseModel):
 # ROUTES AUTH
 # ═══════════════════════════════════════════════════════════
 @app.post("/api/auth/register")
-def auth_register(req: RegisterRequest, db: Session = Depends(get_db)):
+def auth_register(req: RegisterRequest, request: Request, db: Session = Depends(get_db)):
     try:
         email = _normalize_email(req.email)
         if not _validate_email(email) or len(req.password) < 8:
@@ -1057,18 +1085,46 @@ def auth_register(req: RegisterRequest, db: Session = Depends(get_db)):
             raise HTTPException(409, "Email déjà utilisé.")
         def_val, def_unit, _ = _get_default_trial_config(db)
         now = get_utc_now()
-        new_account = Account(email=email, password_hash=_hash_password(req.password), first_name=req.first_name.strip(), last_name=req.last_name.strip(), phone_number=req.phone_number.strip(), plan_code="trial", is_trial=True, is_active=True, expires_at=now + _duration_to_timedelta(def_val, def_unit), created_at=now, last_login_at=now, last_login_device=req.device_id.strip().upper())
+        verify_token = secrets.token_urlsafe(32)
+        new_account = Account(email=email, password_hash=_hash_password(req.password), first_name=req.first_name.strip(), last_name=req.last_name.strip(), phone_number=req.phone_number.strip(), plan_code="trial", is_trial=True, is_active=True, expires_at=now + _duration_to_timedelta(def_val, def_unit), created_at=now, email_verified=False, email_verify_token=verify_token, email_verify_expires=now + timedelta(days=7))
         db.add(new_account)
-        db.flush()
-        device = _enforce_device_limit(new_account, req.device_id, req.device_name, req.platform, req.app_version, db)
         db.commit()
-        db.refresh(new_account)
-        db.refresh(device)
-        return {"status": "success", "message": "Compte créé.", "account": {"id": new_account.id, "email": new_account.email, "first_name": new_account.first_name, "last_name": new_account.last_name, "plan_code": new_account.plan_code, "is_trial": new_account.is_trial, "expires_at": new_account.expires_at.isoformat() if new_account.expires_at else None}, "session_token": device.session_token, "session_expires_at": device.session_expires_at.isoformat(), "access": _account_to_access_payload(new_account, db)}
+        # Not logged in yet, and no device enrolled: the account only
+        # becomes usable once the link below is clicked (auth_login
+        # rejects it otherwise).
+        _send_verify_email(email, f"{_form_base_url(request)}/api/auth/verify-email?token={verify_token}")
+        return {"status": "pending_verification", "message": "Compte créé. Vérifiez votre boîte e-mail pour confirmer votre adresse avant de vous connecter."}
     except HTTPException: raise
     except Exception as e:
         db.rollback()
         raise HTTPException(500, str(e))
+
+@app.get("/api/auth/verify-email", response_class=HTMLResponse)
+def auth_verify_email(token: str, db: Session = Depends(get_db)):
+    """Opened from the link in the e-mail, in a browser -- not called by
+    the app."""
+    account = db.query(Account).filter(Account.email_verify_token == token).first()
+    if not account or not account.email_verify_expires or get_utc_now() > account.email_verify_expires:
+        return HTMLResponse(public_forms.render_result_html("Ce lien est invalide ou a expiré. Demandez-en un nouveau depuis l'app.", ok=False))
+    account.email_verified = True
+    account.email_verify_token = None
+    account.email_verify_expires = None
+    db.commit()
+    return HTMLResponse(public_forms.render_result_html("Votre e-mail est confirmé. Vous pouvez maintenant vous connecter dans l'app.", ok=True))
+
+@app.post("/api/auth/resend-verification")
+def auth_resend_verification(req: ResendVerificationRequest, request: Request, db: Session = Depends(get_db)):
+    email = _normalize_email(req.email)
+    check_rate_limit(f"resend-verify:{email}", window_sec=600, max_requests=1)
+    check_rate_limit(f"resend-verify-ip:{_client_ip(request)}", window_sec=600, max_requests=5)
+    account = db.query(Account).filter(Account.email == email).first()
+    if account and not account.email_verified:
+        verify_token = secrets.token_urlsafe(32)
+        account.email_verify_token = verify_token
+        account.email_verify_expires = get_utc_now() + timedelta(days=7)
+        db.commit()
+        _send_verify_email(email, f"{_form_base_url(request)}/api/auth/verify-email?token={verify_token}")
+    return {"status": "success", "message": "Si ce compte existe et n'est pas encore confirmé, un nouveau lien a été envoyé."}
 
 @app.post("/api/auth/login")
 def auth_login(req: LoginRequest, db: Session = Depends(get_db)):
@@ -1080,6 +1136,8 @@ def auth_login(req: LoginRequest, db: Session = Depends(get_db)):
             raise HTTPException(401, "Email ou mot de passe incorrect.")
         if not _verify_password(req.password, account.password_hash):
             raise HTTPException(401, "Email ou mot de passe incorrect.")
+        if not account.email_verified:
+            raise HTTPException(403, "Confirmez votre adresse e-mail avant de vous connecter : vérifiez votre boîte de réception (ou vos spams).")
         now = get_utc_now()
         # Expired accounts can still sign in: the app opens read-only and
         # offers the subscription (access.expired = true).
@@ -2101,6 +2159,43 @@ def admin_sync_play(code: str, request: Request, req: SyncPlayRequest = SyncPlay
         raise HTTPException(502, str(e))
     _audit(db, request, "plan.sync_play_check" if req.dry_run else "plan.sync_play", plan.id, plan.code, {"prices": prices, **result}, target_type="plan")
     return {"status": "success", "prices_usd": prices, **result}
+
+class AdminCreateAccountRequest(BaseModel):
+    email: str = Field(..., min_length=5, max_length=255)
+    password: str = Field(..., min_length=8, max_length=100)
+    first_name: str = ""
+    last_name: str = ""
+    plan_code: str = "trial"
+    is_yearly: bool = False
+    duration_val: int = 1
+    duration_unit: str = "an"
+
+# ─── Comptes : creation a la main (ex. le testeur Google Play) ───
+@app.post("/api/admin/accounts/create", dependencies=[Depends(require_admin_key)])
+def admin_create_account(req: AdminCreateAccountRequest, request: Request, db: Session = Depends(get_db)):
+    """Creates an account by hand (e.g. the Google Play reviewer login) --
+    already confirmed, no e-mail is sent: unlike /api/auth/register, this
+    is not self-service."""
+    email = _normalize_email(req.email)
+    if not _validate_email(email):
+        raise HTTPException(400, "Email invalide.")
+    if db.query(Account).filter(Account.email == email).first():
+        raise HTTPException(409, "Cette adresse a déjà un compte.")
+    if req.plan_code != "trial" and not db.query(LicensePlan).filter(LicensePlan.code == req.plan_code).first():
+        raise HTTPException(400, "Plan inconnu.")
+    now = get_utc_now()
+    account = Account(
+        email=email, password_hash=_hash_password(req.password),
+        first_name=req.first_name.strip()[:100], last_name=req.last_name.strip()[:100],
+        plan_code=req.plan_code, is_yearly=req.is_yearly, is_trial=(req.plan_code == "trial"),
+        is_active=True, expires_at=now + _duration_to_timedelta(req.duration_val, req.duration_unit),
+        created_at=now, email_verified=True, grant_source="admin",
+    )
+    db.add(account)
+    db.commit()
+    db.refresh(account)
+    _audit(db, request, "account.create", account.id, _mask_email(email), {"plan_code": req.plan_code}, target_type="account")
+    return {"status": "success", "account": _account_dict(account, now)}
 
 # ─── Comptes : lecture ───
 @app.get("/api/admin/accounts", dependencies=[Depends(require_admin_key)])

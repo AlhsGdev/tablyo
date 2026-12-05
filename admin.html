@@ -253,7 +253,7 @@ function envBadge(){ const h=location.hostname; if(h==="localhost"||h==="127.0.0
 /* ───────── libellés ───────── */
 const STATUS = {trial:["Essai","b-info"],paid:["Payant","b-ok"],expired:["Expiré","b-warn"],disabled:["Désactivé","b-bad"]};
 const SOURCE = {play_store:"Google Play",admin:"Accordé à la main",trial:"Essai gratuit"};
-const ACTIONS = {"account.play_purchase":"Abonnement Google Play","plan.sync_play":"Prix envoyés à Google Play","plan.sync_play_check":"Prix vérifiés (Google Play)","plan.sync_play_failed":"Envoi à Google Play refusé","org.create":"Entreprise créée","org.update":"Entreprise modifiée","org.owner_create":"Responsable créé","org.member_add":"Employé ajouté","org.member_remove":"Employé retiré","org.member_password":"Mot de passe d'un employé changé","org.seats_full":"Postes atteints","account.grant":"Accès accordé","account.extend":"Durée prolongée","account.reset_trial":"Remis en essai","account.update":"Infos modifiées","account.note":"Note modifiée","account.enable":"Compte activé","account.disable":"Compte désactivé","account.delete":"Compte supprimé","device.revoke":"Appareil révoqué","devices.reset":"Appareils dissociés","bulk.extend":"Lot : prolongation","bulk.activate":"Lot : activation","bulk.deactivate":"Lot : désactivation","bulk.reset_devices":"Lot : appareils dissociés","accounts.export":"Export CSV","plan.update":"Plan modifié","benefits.update":"Avantages des plans modifiés","news.create":"Actualité publiée","news.update":"Actualité modifiée","news.delete":"Actualité supprimée","config.default_trial":"Essai par défaut modifié"};
+const ACTIONS = {"account.play_purchase":"Abonnement Google Play","plan.sync_play":"Prix envoyés à Google Play","plan.sync_play_check":"Prix vérifiés (Google Play)","plan.sync_play_failed":"Envoi à Google Play refusé","org.create":"Entreprise créée","org.update":"Entreprise modifiée","org.owner_create":"Responsable créé","org.member_add":"Employé ajouté","org.member_remove":"Employé retiré","org.member_password":"Mot de passe d'un employé changé","org.seats_full":"Postes atteints","account.grant":"Accès accordé","account.extend":"Durée prolongée","account.reset_trial":"Remis en essai","account.update":"Infos modifiées","account.note":"Note modifiée","account.enable":"Compte activé","account.disable":"Compte désactivé","account.delete":"Compte supprimé","device.revoke":"Appareil révoqué","devices.reset":"Appareils dissociés","bulk.extend":"Lot : prolongation","bulk.activate":"Lot : activation","bulk.deactivate":"Lot : désactivation","bulk.reset_devices":"Lot : appareils dissociés","accounts.export":"Export CSV","plan.update":"Plan modifié","benefits.update":"Avantages des plans modifiés","news.create":"Actualité publiée","news.update":"Actualité modifiée","news.delete":"Actualité supprimée","config.default_trial":"Essai par défaut modifié","message.status":"Statut d'un message modifié","message.delete":"Message supprimé"};
 function statusBadge(a){ const [t,c]=STATUS[a.status]||["?","b-mute"]; return h("span",{class:"badge "+c},t); }
 function planName(code){ const p=S.plans.find(x=>x.code===code); return p?p.name:(code||"—"); }
 function srcText(a){ return SOURCE[a.source]||a.source; }
@@ -302,7 +302,7 @@ function viewLogin(msg){
 }
 
 /* ───────── coquille ───────── */
-const NAV=[["dashboard","Tableau de bord","grid","Tableau"],["accounts","Comptes","users","Comptes"],["plans","Plans","diamond","Plans"],["orgs","Entreprises","users","Entrep."],["news","Actualités","news","Actus"],["audit","Journal","clock","Journal"],["settings","Réglages","settings","Réglages"]];
+const NAV=[["dashboard","Tableau de bord","grid","Tableau"],["accounts","Comptes","users","Comptes"],["plans","Plans","diamond","Plans"],["orgs","Entreprises","users","Entrep."],["news","Actualités","news","Actus"],["messages","Messages","phone","Messages"],["audit","Journal","clock","Journal"],["settings","Réglages","settings","Réglages"]];
 function shell(content){
   const [ec,el]=envBadge();
   const link=(n,cls)=>h("a",{class:cls||"nav",href:"#/"+n[0],"aria-current":S.route===n[0]?"page":null},icon(n[2]),cls?n[3]:n[1]);
@@ -684,9 +684,51 @@ function newsModal(n,after){
       await api(n?"/api/admin/news/"+n.id:"/api/admin/news/create",{method:n?"PUT":"POST",body}); toast(n?"Actualité modifiée":"Actualité publiée"); after(); }}]});
 }
 
+/* ───────── messages (contact & avis) ───────── */
+const MSG_KIND=[["","Tous"],["contact","Contact"],["feedback","Avis"]];
+const MSG_STATUS={new:["Nouveau","b-bad"],read:["Lu","b-mute"],archived:["Archivé","b-mute"]};
+async function viewMessages(box){
+  const M=S.msg||(S.msg={kind:"",status:""});
+  const chips=h("div",{class:"seg"},MSG_KIND.map(([v,l])=>h("button",{class:"chip",type:"button","aria-pressed":M.kind===v?"true":"false",onclick:()=>{M.kind=v;load();}},l)));
+  const statusSel=h("select",{"aria-label":"Statut",onchange:e=>{M.status=e.target.value;load();}},[["","Tous statuts"],["new","Nouveau"],["read","Lu"],["archived","Archivé"]].map(([v,l])=>h("option",{value:v,selected:M.status===v},l)));
+  const list=h("div",null,loading());
+  box.replaceChildren(h("div",{class:"stack",style:{gap:"14px"}},
+    h("div",{class:"row wrap"},h("h1",null,"Messages"),h("span",{class:"muted small"},"Contact et avis internes : jamais publiés, visibles seulement ici.")),
+    h("div",{class:"toolbar"},chips,h("div",{style:{width:"170px"}},statusSel)),
+    list));
+  async function load(){
+    list.replaceChildren(loading());
+    try{
+      const p=new URLSearchParams(); if(M.kind) p.set("kind",M.kind); if(M.status) p.set("status",M.status);
+      const d=await api("/api/admin/messages?"+p); draw(d.messages);
+    }catch(e){ list.replaceChildren(failure(e,load)); }
+  }
+  function setStatus(id,status){ return async()=>{ try{ await api(`/api/admin/messages/${id}/status?status=${status}`,{method:"POST"}); load(); }catch(e){ toast(e.message,true); } }; }
+  function draw(items){
+    if(!items.length){ list.replaceChildren(h("div",{class:"empty"},icon("phone"),h("p",null,"Aucun message."))); return; }
+    list.replaceChildren(h("div",{class:"stack"},items.map(m=>{
+      const st=MSG_STATUS[m.status]||["?","b-mute"];
+      return h("div",{class:"card"},
+        h("div",{class:"row wrap"},
+          h("span",{class:"badge "+(m.kind==="contact"?"b-info":"b-warn")},m.kind==="contact"?"Contact":"Avis"),
+          h("span",{class:"badge "+st[1]},st[0]),
+          m.rating?h("span",{style:{color:"var(--saffron)",fontWeight:"700"},title:m.rating+"/5"},"★".repeat(m.rating)+"☆".repeat(5-m.rating)):null,
+          h("span",{class:"small muted"},dateRel(m.created_at)),
+          h("div",{class:"right row"},
+            m.status!=="read"?h("button",{class:"btn sm",onclick:setStatus(m.id,"read")},icon("check"),"Marquer lu"):null,
+            m.status!=="archived"?h("button",{class:"btn sm ghost",onclick:setStatus(m.id,"archived")},"Archiver"):null,
+            h("button",{class:"btn sm bad",onclick:async()=>{ if(!await confirmDialog({title:"Supprimer ce message ?",message:(m.message||"").slice(0,140),confirm:"Supprimer",danger:true})) return; try{ await api("/api/admin/messages/"+m.id,{method:"DELETE"}); toast("Supprimé"); load(); }catch(e){ toast(e.message,true); } }},icon("trash")))),
+        m.subject?h("h3",{style:{margin:"10px 0 4px"}},m.subject):null,
+        h("p",{style:{margin:"6px 0",whiteSpace:"pre-wrap"}},m.message||"—"),
+        h("div",{class:"small muted mono"},m.email));
+    })));
+  }
+  load();
+}
+
 /* ───────── journal ───────── */
 async function viewAudit(box){
-  const A=S.audit; const sel=h("select",{"aria-label":"Type",onchange:e=>{A.filter=e.target.value;A.items=[];viewAudit(box);}},[["","Toutes les actions"],["account","Comptes"],["bulk","Lots"],["device","Appareils"],["plan","Plans"],["news","Actualités"],["config","Configuration"],["accounts.export","Exports"]].map(([v,l])=>h("option",{value:v,selected:A.filter===v},l)));
+  const A=S.audit; const sel=h("select",{"aria-label":"Type",onchange:e=>{A.filter=e.target.value;A.items=[];viewAudit(box);}},[["","Toutes les actions"],["account","Comptes"],["bulk","Lots"],["device","Appareils"],["plan","Plans"],["news","Actualités"],["message","Messages"],["config","Configuration"],["accounts.export","Exports"]].map(([v,l])=>h("option",{value:v,selected:A.filter===v},l)));
   const list=h("div",null,loading());
   box.replaceChildren(h("div",{class:"stack",style:{gap:"14px"}},h("div",{class:"row wrap"},h("h1",null,"Journal d'administration"),h("div",{class:"right",style:{width:"220px"}},sel)),
     h("p",{class:"muted small",style:{margin:0}},"Chaque action faite depuis cette console, l'outil bureau ou un script est enregistrée ici. Les e-mails y sont masqués."),list));
@@ -725,7 +767,7 @@ function render(msg){
   if(!S.token){ S.route="login"; app.replaceChildren(viewLogin(msg)); return; }
   const m=location.hash.replace(/^#\//,"").split("/"); let route=m[0]||"dashboard"; if(!NAV.some(n=>n[0]===route)) route="dashboard";
   S.route=route; const box=h("div"); app.replaceChildren(shell(box)); closeAll();
-  ({dashboard:viewDashboard,accounts:viewAccounts,plans:viewPlans,orgs:viewOrgs,news:viewNews,audit:viewAudit,settings:viewSettings})[route](box);
+  ({dashboard:viewDashboard,accounts:viewAccounts,plans:viewPlans,orgs:viewOrgs,news:viewNews,messages:viewMessages,audit:viewAudit,settings:viewSettings})[route](box);
   if(route==="accounts"&&m[1]&&/^\d+$/.test(m[1])) openAccount(parseInt(m[1],10));
   document.title="Tablyo · "+(NAV.find(n=>n[0]===route)||[0,"Administration"])[1];
 }
